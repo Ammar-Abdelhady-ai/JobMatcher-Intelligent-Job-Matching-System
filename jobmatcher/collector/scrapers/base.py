@@ -178,6 +178,12 @@ class BrowserFetcher:
             opts.add_argument("--headless=new")
         opts.add_argument("--window-size=1366,900")
         opts.add_experimental_option("prefs", {"profile.managed_default_content_settings.images": 2})
+        # a private, throwaway profile per browser: parallel sites never share one, and it is
+        # removed in close()
+        import tempfile
+
+        self.profile_dir = tempfile.mkdtemp(prefix="jobmatcher-chrome-")
+        opts.add_argument(f"--user-data-dir={self.profile_dir}")
         service = None
         chrome_bin = os.environ.get("CHROME_BIN")
         if chrome_bin:  # inside Docker: Debian's chromium + chromedriver, no sandbox / small /dev/shm
@@ -188,7 +194,11 @@ class BrowserFetcher:
             opts.add_argument("--disable-dev-shm-usage")
             service = Service(os.environ.get("CHROMEDRIVER", "/usr/bin/chromedriver"))
         # without CHROME_BIN, Selenium Manager finds Chrome and a matching driver by itself
-        self.driver = webdriver.Chrome(options=opts, service=service)
+        try:
+            self.driver = webdriver.Chrome(options=opts, service=service)
+        except Exception:
+            self._remove_profile()
+            raise
         self.driver.set_page_load_timeout(60)
         self.challenge_timeout = challenge_timeout
         self.settle = settle
@@ -205,8 +215,16 @@ class BrowserFetcher:
         time.sleep(self.settle)  # let client-side rendering finish
         return self.driver.page_source
 
+    def _remove_profile(self) -> None:
+        import shutil
+
+        shutil.rmtree(self.profile_dir, ignore_errors=True)
+
     def close(self) -> None:
-        self.driver.quit()
+        try:
+            self.driver.quit()
+        finally:
+            self._remove_profile()
 
 
 class Scraper(ABC):

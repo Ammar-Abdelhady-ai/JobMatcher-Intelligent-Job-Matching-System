@@ -12,6 +12,8 @@ RUN pip install -r requirements/api.txt
 # bake the embedding model into the image so the container starts without downloading it
 RUN python -c "from sentence_transformers import SentenceTransformer as S; S('sentence-transformers/all-MiniLM-L6-v2')"
 
+# the model is baked in above; never call the Hugging Face Hub at runtime
+ENV HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 COPY jobmatcher/ jobmatcher/
 RUN useradd -m -u 1000 app && mkdir -p /app/data/.cache && chown -R app /app/data /models
 USER app

@@ -164,8 +164,10 @@ def test_mariadb_roundtrip(jobs_df):
     db.init_db(engine)
     rows = jobs_df.to_dict(orient="records")
     rows.append({"job_link": "https://x/ar", "job_title": "مهندس بيانات", "job_description": "عربي ✓ emoji 🚀"})
-    assert db.upsert_jobs(engine, rows) == 5
-    db.upsert_jobs(engine, [dict(rows[0], job_title="Updated")])
+    assert db.upsert_jobs(engine, rows).inserted == 5
+    again = db.upsert_jobs(engine, rows)
+    assert (again.inserted, again.updated, again.unchanged) == (0, 0, 5)
+    assert db.upsert_jobs(engine, [dict(rows[0], job_title="Updated")]).updated == 1
     df = db.load_jobs(engine)
     assert len(df) == 5 and df.iloc[0].job_title == "Updated"
     assert df.iloc[4].job_description == "عربي ✓ emoji 🚀"  # utf8mb4

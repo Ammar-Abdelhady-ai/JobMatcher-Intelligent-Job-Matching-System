@@ -62,10 +62,21 @@ def fake_embedder():
 
 @pytest.fixture
 def engine(tmp_path):
+    """A fresh empty database per test: SQLite by default, or MariaDB when TEST_MARIADB_URL is
+    set (point it at a throwaway database: its tables are dropped before every test)."""
+    import os
+
     from jobmatcher.core import db
-    e = db.get_engine(f"sqlite:///{tmp_path / 'test.db'}")
+
+    url = os.environ.get("TEST_MARIADB_URL")
+    if url:
+        e = db.get_engine(url)
+        db.metadata.drop_all(e)
+    else:
+        e = db.get_engine(f"sqlite:///{tmp_path / 'test.db'}")
     db.init_db(e)
-    return e
+    yield e
+    e.dispose()
 
 
 @pytest.fixture(scope="session")

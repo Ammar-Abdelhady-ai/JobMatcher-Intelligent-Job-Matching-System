@@ -53,8 +53,25 @@ docker compose logs -f collector                                     # watch col
 docker compose exec collector python -m jobmatcher stats             # jobs per site + last scrape status
 docker compose run --rm collector python -m jobmatcher scrape --site linkedin --query "devops" --max-jobs 30
 docker compose up -d --scale collector=0                             # pause collection
-docker compose down                                                  # stop (data kept in volumes)
+docker compose down                                                  # stop (data is kept)
 ```
+
+All data lives in `./.docker-data/` (change it with `DATA_ROOT` in `.env`):
+- `mariadb/`: the database
+- `prometheus/`: metrics history
+- `api-cache/`: embedding cache
+
+Back it up or delete it like any folder. The containers keep their temporary files in memory (`tmpfs`), so a nearly full system disk doesn't break the model or Chromium.
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| Collector logs `NameResolutionError` / every site `error` | The containers have no internet. Check with `docker run --rm python:3.12-slim python -c "import socket;print(socket.gethostbyname('pypi.org'))"`. Restarting Docker usually restores its network rules: `sudo systemctl restart docker`. |
+| `no space left on device` while building or starting | Docker's own storage (usually on `/`) is full. Free space with `docker builder prune`, or move Docker's `data-root`. |
+| api not healthy for a few minutes on first start | It is encoding every job once (about 1 min per 3,000 jobs on CPU). Later starts use the cache. |
+| `semantic: false` in `GET /` | The model couldn't load. The API log line `Semantic model unavailable (...)` gives the reason. Matching still works on keywords. |
+| Jaeger UI is empty | Send a request first. Pick service `jobmatcher-api` or `jobmatcher-collector`. Jaeger v2's HTTP API is `/api/v3/...`. |
 
 ## How data collection works
 
@@ -110,8 +127,8 @@ pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements-dev.txt
 
 python -m jobmatcher import                      # seed data/jobmatcher.db (SQLite) from "Save Data"
-uvicorn jobmatcher.api:app                       # terminal 1
-streamlit run streamlit_app.py                   # terminal 2
+uvicorn jobmatcher.api.app:app                   # terminal 1
+streamlit run ui/streamlit_app.py                # terminal 2
 python -m jobmatcher -v collect --interval 600   # terminal 3 (optional)
 ```
 
@@ -123,28 +140,35 @@ To use the Docker MariaDB from your machine, set `DATABASE_URL=mysql+pymysql://j
 pytest                    # 108 offline tests: parsers on saved real pages, DB, collector, API, metrics, tracing
 pytest -m model           # real MiniLM model on the real dataset, API end-to-end
 pytest -m live            # real scraping (LinkedIn and Wuzzuf must pass; blocked sites are xfail)
-TEST_MARIADB_URL=mysql+pymysql://jobmatcher:<pw>@127.0.0.1:3307/jobmatcher pytest -m mariadb
+# whole suite on real MariaDB (use a throwaway database: tables are dropped per test)
+docker compose exec db mariadb -uroot -p -e "CREATE DATABASE jobmatcher_test; GRANT ALL ON jobmatcher_test.* TO 'jobmatcher'@'%'"
+TEST_MARIADB_URL="mysql+pymysql://jobmatcher:<pw>@127.0.0.1:3307/jobmatcher_test?charset=utf8mb4" pytest -m "not live and not model"
 ```
 
 ## Project layout
 
 ```
 jobmatcher/
-  api.py           FastAPI service (+ DB auto-reload, /metrics)
-  collector.py     always-on collection service
-  cli.py           init-db | import | scrape | collect | stats | export
-  db.py            SQLAlchemy schema, change-detecting upsert
-  matching.py      TF-IDF + embedding ranking
-  embeddings.py    MiniLM + per-job vector cache
-  telemetry.py     OpenTelemetry + Prometheus
-  merge.py         normalise and merge CSVs (2023 data import)
-  pdf.py, summarizer.py
-  scrapers/        linkedin, wuzzuf, bayt, indeed + shared base
-streamlit_app.py   UI
-Dockerfile         targets: api, collector, ui
-docker-compose.yml all 9 services
-docker/            prometheus + otel-collector config
-Save Data/         the 2023 scrapes (seed data)
-Data Collection code/  original 2023 notebooks (reference only)
-tests/
+  core/                 shared by all services
+    config.py             settings (environment variables)
+    db.py                 tables, change-detecting upsert, queries
+    telemetry.py          OpenTelemetry tracing + Prometheus metrics
+  api/                  matching service      -> uvicorn jobmatcher.api.app:app
+    app.py                FastAPI app, DB auto-reload, /metrics
+    matching.py           TF-IDF + semantic ranking
+    embeddings.py         MiniLM + per-job vector cache
+    pdf.py, summarizer.py
+  collector/            data-collection service -> python -m jobmatcher collect
+    service.py            the always-on loop (parallel sites, only new/changed jobs)
+    merge.py              CSV clean/merge (2023 data import)
+    scrapers/             base.py + linkedin, wuzzuf, bayt, indeed
+  cli.py                init-db | import | scrape | collect | stats | export
+ui/streamlit_app.py     frontend
+docker/                 one folder per container: api/, collector/, ui/ Dockerfiles,
+                        prometheus/ (scrape config + alerts), otel/ (collector config)
+docker-compose.yml      all services
+requirements/           per-service dependencies (requirements.txt = all of them)
+tests/                  mirrors jobmatcher/: core/, api/, collector/ + test_live.py
+Save Data/              the 2023 scrapes (seed data)
+Data Collection code/   original 2023 notebooks (reference only)
 ```

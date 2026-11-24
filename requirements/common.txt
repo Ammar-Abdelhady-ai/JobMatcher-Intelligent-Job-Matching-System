@@ -1,7 +1,7 @@
 # Shared by the api and collector services
 pandas>=2.2
 numpy>=1.26
-sqlalchemy>=2.0
+sqlalchemy>=2.0,<2.1   # opentelemetry-instrumentation-sqlalchemy supports < 2.1
 pymysql>=1.1
 cryptography>=42        # MariaDB/MySQL auth (caching_sha2 / ed25519)
 requests>=2.32

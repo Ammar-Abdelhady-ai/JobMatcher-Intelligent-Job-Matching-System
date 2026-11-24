@@ -59,7 +59,7 @@ def instrument_app(app) -> None:
     if _configured:
         from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
-        FastAPIInstrumentor.instrument_app(app, excluded_urls="metrics,health")
+        FastAPIInstrumentor.instrument_app(app, excluded_urls="metrics,health,ready")
 
 
 def shutdown() -> None:
