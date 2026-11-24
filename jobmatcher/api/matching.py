@@ -37,6 +37,10 @@ class JobMatcher:
                 jobs[col] = ""
         self.jobs = jobs.reset_index(drop=True)
         texts = job_text(self.jobs)
+        norm = lambda col: self.jobs[col].fillna("").astype(str).str.lower().str.split().str.join(" ")
+        # jobs without a company are never merged (we can't tell two "Data Analyst" posts apart)
+        company = norm("company_name")
+        self._dedupe_keys = [(t, c) if c else (t, i) for i, (t, c) in enumerate(zip(norm("job_title"), company))]
         self.vectorizer = TfidfVectorizer(stop_words="english", sublinear_tf=True, ngram_range=(1, 2), min_df=1)
         self.tfidf_vectors = self.vectorizer.fit_transform(texts)
 
@@ -65,14 +69,26 @@ class JobMatcher:
         return w * sem + (1 - w) * kw
 
     def rank(self, text: str, top_n: int) -> list[dict]:
-        """The top_n jobs most similar to text, best first, each with a 'score' in [0, 1]."""
+        """The top_n jobs most similar to text, best first, each with a 'score' in [0, 1].
+
+        The same posting often appears on several sites (or twice on one); only the best-scoring
+        copy of each (title, company) pair is returned, so the user sees top_n different jobs.
+        """
         if top_n < 1:
             raise ValueError("top_n must be >= 1")
         scores = self.scores(text)
-        top_n = min(top_n, len(scores))
-        order = np.argsort(-scores, kind="stable")[:top_n]  # stable: ties keep dataset order
-        out = self.jobs.iloc[order][JOB_COLUMNS].fillna("").astype(str)
+        order = np.argsort(-scores, kind="stable")  # stable: ties keep dataset order
+        picked, seen = [], set()
+        for idx in order:
+            key = self._dedupe_keys[idx]
+            if key in seen:
+                continue
+            seen.add(key)
+            picked.append(idx)
+            if len(picked) == top_n:
+                break
+        out = self.jobs.iloc[picked][JOB_COLUMNS].fillna("").astype(str)
         records = out.to_dict(orient="records")
-        for rec, idx in zip(records, order):
+        for rec, idx in zip(records, picked):
             rec["score"] = round(float(scores[idx]), 4)
         return records

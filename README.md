@@ -67,7 +67,7 @@ Back it up or delete it like any folder. The containers keep their temporary fil
 
 | Symptom | Cause / fix |
 |---|---|
-| Collector logs `NameResolutionError` / every site `error` | The containers have no internet. Check with `docker run --rm python:3.12-slim python -c "import socket;print(socket.gethostbyname('pypi.org'))"`. Restarting Docker usually restores its network rules: `sudo systemctl restart docker`. |
+| Collector logs `NameResolutionError` / every site `error` | The containers have no internet. Check with `docker run --rm python:3.12-slim python -c "import socket;print(socket.gethostbyname('pypi.org'))"`. Restarting Docker usually restores its network rules: `sudo systemctl restart docker`. Until then, run the collector on the host network: `docker compose -f docker-compose.yml -f docker-compose.host-network.yml up -d`. |
 | `no space left on device` while building or starting | Docker's own storage (usually on `/`) is full. Free space with `docker builder prune`, or move Docker's `data-root`. |
 | api not healthy for a few minutes on first start | It is encoding every job once (about 1 min per 3,000 jobs on CPU). Later starts use the cache. |
 | `semantic: false` in `GET /` | The model couldn't load. The API log line `Semantic model unavailable (...)` gives the reason. Matching still works on keywords. |

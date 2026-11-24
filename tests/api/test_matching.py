@@ -108,3 +108,18 @@ def test_real_dataset_sanity(legacy_jobs_df):
     assert sum(r["label"] == "web development" for r in web) >= 7
     mob = m.rank("android ios flutter kotlin swift mobile app developer", 10)
     assert sum(r["label"] == "mobile app" for r in mob) >= 5
+
+
+def test_duplicate_postings_are_collapsed(jobs_df):
+    dup = jobs_df.iloc[[0]].assign(job_link="https://other-site/1", source="indeed",
+                                   job_title="  machine learning ENGINEER ")  # same job, other site
+    m = JobMatcher(pd.concat([jobs_df, dup], ignore_index=True))
+    res = m.rank("python pytorch deep learning nlp", 4)
+    titles = [(r["job_title"].lower().strip(), r["company_name"]) for r in res]
+    assert len(res) == 4 and len(set(titles)) == 4  # 4 different jobs, not the same one twice
+    assert len(m.rank("python", 100)) == 4  # 5 rows, 4 distinct jobs
+
+
+def test_jobs_without_company_are_not_merged(jobs_df):
+    rows = jobs_df.assign(company_name="", job_title="Engineer")
+    assert len(JobMatcher(rows).rank("engineer", 10)) == 4
