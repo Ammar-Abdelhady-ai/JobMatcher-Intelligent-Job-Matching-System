@@ -1,0 +1,9 @@
+-r common.txt
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
+pymupdf>=1.24
+scikit-learn>=1.5
+opentelemetry-instrumentation-fastapi>=0.48b0
+# semantic matching (torch: install the CPU build first, see Dockerfile / README)
+sentence-transformers>=3.0

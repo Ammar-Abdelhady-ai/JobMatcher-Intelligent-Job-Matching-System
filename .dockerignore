@@ -1,0 +1,12 @@
+.venv
+.git
+.vscode
+.claude
+.code
+**/__pycache__
+.pytest_cache
+data
+tests
+app
+Data Collection code
+*.pkl

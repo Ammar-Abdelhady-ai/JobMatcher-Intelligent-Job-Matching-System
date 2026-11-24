@@ -1,0 +1,145 @@
+# JobMatcher: every part runs in its own container.
+#
+#   docker compose up -d --build
+#
+#   UI            http://localhost:8501
+#   API (docs)    http://localhost:8000/docs
+#   phpMyAdmin    http://localhost:8080       (server: db, user/password from .env)
+#   Prometheus    http://localhost:9090
+#   Jaeger        http://localhost:16687      (OpenTelemetry traces)
+#   Collector     http://localhost:9100/metrics
+
+name: jobmatcher
+
+x-db-env: &db-env
+  DATABASE_URL: mysql+pymysql://${DB_USER:-jobmatcher}:${DB_PASSWORD:-jobmatcher}@db:3306/${DB_NAME:-jobmatcher}?charset=utf8mb4
+
+x-otel-env: &otel-env
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+
+services:
+  # ------------------------------------------------------------ data
+  db:
+    image: mariadb:11
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: ${DB_NAME:-jobmatcher}
+      MARIADB_USER: ${DB_USER:-jobmatcher}
+      MARIADB_PASSWORD: ${DB_PASSWORD:-jobmatcher}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-rootpass}
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    volumes:
+      - db-data:/var/lib/mysql
+    ports:
+      - "127.0.0.1:${DB_PORT:-3307}:3306"   # for local tools / tests; localhost only
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  phpmyadmin:
+    image: phpmyadmin:5
+    restart: unless-stopped
+    environment:
+      PMA_HOST: db
+      PMA_PORT: 3306
+      UPLOAD_LIMIT: 64M
+    ports:
+      - "8080:80"
+    depends_on:
+      db: { condition: service_healthy }
+
+  # one-shot: create tables and seed an empty database with the 2023 dataset, then exit
+  db-init:
+    build: { context: ., dockerfile: docker/collector/Dockerfile }
+    image: jobmatcher-collector
+    environment:
+      <<: *db-env
+    command: ["python", "-m", "jobmatcher", "import", "--if-empty"]
+    restart: "no"
+    depends_on:
+      db: { condition: service_healthy }
+
+  # ------------------------------------------------------------ services
+  collector:
+    image: jobmatcher-collector
+    restart: unless-stopped
+    environment:
+      <<: [*db-env, *otel-env]
+      OTEL_SERVICE_NAME: jobmatcher-collector
+      COLLECTOR_SITES: ${COLLECTOR_SITES:-linkedin,wuzzuf,bayt,indeed}
+      COLLECTOR_QUERIES: ${COLLECTOR_QUERIES:-data science;web development;mobile app}
+      COLLECTOR_MAX_JOBS: ${COLLECTOR_MAX_JOBS:-100}
+      COLLECTOR_INTERVAL_SECONDS: ${COLLECTOR_INTERVAL_SECONDS:-1800}
+      COLLECTOR_REFRESH_HOURS: ${COLLECTOR_REFRESH_HOURS:-24}
+      COLLECTOR_HEADLESS: "true"
+    shm_size: 1gb   # Chromium
+    ports:
+      - "9100:9100"
+    depends_on:
+      db-init: { condition: service_completed_successfully }
+      otel-collector: { condition: service_started }
+
+  api:
+    build: { context: ., dockerfile: docker/api/Dockerfile }
+    image: jobmatcher-api
+    restart: unless-stopped
+    environment:
+      <<: [*db-env, *otel-env]
+      OTEL_SERVICE_NAME: jobmatcher-api
+      JOBMATCHER_RELOAD_INTERVAL: ${API_RELOAD_INTERVAL:-60}
+      JOBMATCHER_SEMANTIC_WEIGHT: ${SEMANTIC_WEIGHT:-0.6}
+    volumes:
+      - api-cache:/app/data/.cache    # embedding cache survives restarts
+    ports:
+      - "8000:8000"
+    depends_on:
+      db-init: { condition: service_completed_successfully }
+      otel-collector: { condition: service_started }
+
+  ui:
+    build: { context: ., dockerfile: docker/ui/Dockerfile }
+    image: jobmatcher-ui
+    restart: unless-stopped
+    environment:
+      JOBMATCHER_API_URL: http://api:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      api: { condition: service_healthy }
+
+  # ------------------------------------------------------------ observability
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.138.0
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./docker/otel/config.yaml:/etc/otelcol/config.yaml:ro
+    depends_on:
+      - jaeger
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0   # v2 all-in-one: OTLP in, UI on 16686
+    restart: unless-stopped
+    ports:
+      - "16687:16686"
+
+  prometheus:
+    image: prom/prometheus:v3.0.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./docker/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+
+volumes:
+  db-data:
+  api-cache:
+  prometheus-data:

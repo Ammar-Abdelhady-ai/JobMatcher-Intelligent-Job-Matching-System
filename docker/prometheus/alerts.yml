@@ -1,0 +1,33 @@
+groups:
+  - name: jobmatcher
+    rules:
+      - alert: ServiceDown
+        expr: up{job=~"jobmatcher-.*"} == 0
+        for: 2m
+        annotations:
+          summary: "{{ $labels.job }} is not responding"
+
+      - alert: SiteNotCollected
+        # no successful scrape of a site for 6 hours (blocked, broken selectors, or down)
+        expr: time() - jobmatcher_collector_last_success_timestamp_seconds > 6 * 3600
+        for: 10m
+        annotations:
+          summary: "No successful scrape of {{ $labels.site }} for 6h"
+
+      - alert: SiteBlocked
+        expr: jobmatcher_collector_site_backoff_cycles > 0
+        for: 1h
+        annotations:
+          summary: "{{ $labels.site }} is blocking the collector"
+
+      - alert: PredictionErrors
+        expr: rate(jobmatcher_predictions_total{outcome="error"}[5m]) > 0
+        for: 5m
+        annotations:
+          summary: "The API is failing CV match requests"
+
+      - alert: SlowMatching
+        expr: histogram_quantile(0.95, rate(jobmatcher_http_request_duration_seconds_bucket{route="/prediction"}[10m])) > 10
+        for: 10m
+        annotations:
+          summary: "p95 /prediction latency above 10s"

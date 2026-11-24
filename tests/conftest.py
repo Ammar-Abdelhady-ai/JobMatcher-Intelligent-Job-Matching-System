@@ -1,32 +1,16 @@
-import os
-from pathlib import Path
+"""Pytest fixtures shared by all test folders."""
 
-import fitz
 import numpy as np
 import pandas as pd
 import pytest
 
-FIXTURES = Path(__file__).parent / "fixtures"
-ROOT = Path(__file__).resolve().parent.parent
+from tests.helpers import ROOT
 
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "live: hits real job websites (run with -m live)")
     config.addinivalue_line("markers", "model: downloads/runs a real ML model (run with -m model)")
-
-
-def fixture(name: str) -> str:
-    return (FIXTURES / name).read_text(encoding="utf-8")
-
-
-def make_pdf(*pages: str) -> bytes:
-    doc = fitz.open()
-    for text in pages:
-        page = doc.new_page()
-        page.insert_textbox(fitz.Rect(40, 40, 560, 800), text, fontsize=10)
-    data = doc.tobytes()
-    doc.close()
-    return data
+    config.addinivalue_line("markers", "mariadb: needs a running MariaDB (TEST_MARIADB_URL)")
 
 
 @pytest.fixture
@@ -77,8 +61,19 @@ def fake_embedder():
 
 
 @pytest.fixture
-def real_jobs_csv():
-    p = ROOT / "data" / "all.csv"
-    if not p.exists():
-        pytest.skip("data/all.csv not built")
-    return p
+def engine(tmp_path):
+    from jobmatcher.core import db
+    e = db.get_engine(f"sqlite:///{tmp_path / 'test.db'}")
+    db.init_db(e)
+    return e
+
+
+@pytest.fixture(scope="session")
+def legacy_jobs_df():
+    """The real 2023 dataset, merged from 'Save Data' exactly as the import command does."""
+    from jobmatcher.collector.merge import find_csvs, merge
+
+    files = find_csvs(ROOT / "Save Data")
+    if not files:
+        pytest.skip("'Save Data' CSVs not present")
+    return merge(files)

@@ -1,0 +1,205 @@
+"""Job storage in a SQL database (MariaDB/MySQL in Docker, SQLite for local runs and tests).
+
+Tables
+  jobs         one row per job posting, unique on job_link (re-scrapes update in place)
+  scrape_runs  one row per (site, query) scrape: when, how many jobs, ok/blocked/error
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Iterable
+
+import pandas as pd
+from sqlalchemy import (Column, DateTime, Integer, MetaData, String, Table, Text, create_engine, func,
+                        select, update)
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
+from sqlalchemy.engine import Engine
+
+from jobmatcher import JOB_COLUMNS
+
+metadata = MetaData()
+
+LONG_TEXT = Text().with_variant(MEDIUMTEXT(), "mysql", "mariadb")
+
+# VARCHAR limits; values are truncated to fit so strict-mode MariaDB never rejects a row
+LIMITS = {"job_link": 700, "label": 100, "job_title": 300, "company_name": 300,
+          "city_name": 200, "job_type": 100, "source": 32}
+
+jobs = Table(
+    "jobs", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("job_link", String(LIMITS["job_link"]), nullable=False, unique=True),
+    Column("label", String(LIMITS["label"]), nullable=False, default="", index=True),
+    Column("job_title", String(LIMITS["job_title"]), nullable=False, default=""),
+    Column("company_name", String(LIMITS["company_name"]), nullable=False, default=""),
+    Column("job_description", LONG_TEXT, nullable=False, default=""),
+    Column("job_requirements", LONG_TEXT, nullable=False, default=""),
+    Column("city_name", String(LIMITS["city_name"]), nullable=False, default=""),
+    Column("job_type", String(LIMITS["job_type"]), nullable=False, default=""),
+    Column("source", String(LIMITS["source"]), nullable=False, default="", index=True),
+    Column("content_hash", String(64), nullable=False, default=""),
+    Column("created_at", DateTime, nullable=False),   # first seen
+    Column("updated_at", DateTime, nullable=False, index=True),   # content last changed
+    Column("checked_at", DateTime, nullable=False),   # last time the posting was fetched
+    mysql_charset="utf8mb4",
+    mysql_collate="utf8mb4_unicode_ci",
+)
+
+scrape_runs = Table(
+    "scrape_runs", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("site", String(32), nullable=False, index=True),
+    Column("query", String(200), nullable=False),
+    Column("status", String(16), nullable=False),  # ok | empty | blocked | error
+    Column("jobs_found", Integer, nullable=False, default=0),
+    Column("error", Text),
+    Column("started_at", DateTime, nullable=False),
+    Column("finished_at", DateTime, nullable=False),
+    mysql_charset="utf8mb4",
+)
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+
+
+def get_engine(url: str) -> Engine:
+    kwargs = {"pool_pre_ping": True, "future": True}
+    if url.startswith("mysql") or url.startswith("mariadb"):
+        kwargs["pool_recycle"] = 3600
+    return create_engine(url, **kwargs)
+
+
+def init_db(engine: Engine) -> None:
+    metadata.create_all(engine)
+
+
+def _clean_row(row: dict) -> dict:
+    out = {}
+    for col in JOB_COLUMNS:
+        v = row.get(col, "")
+        v = "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v).strip()
+        if col in LIMITS:
+            v = v[: LIMITS[col]]
+        out[col] = v
+    return out
+
+
+def content_hash(row: dict) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    for col in JOB_COLUMNS:
+        if col != "job_link":
+            h.update(row.get(col, "").encode())
+            h.update(b"\0")
+    return h.hexdigest()
+
+
+@dataclass
+class UpsertResult:
+    inserted: int = 0
+    updated: int = 0
+    unchanged: int = 0
+
+    @property
+    def written(self) -> int:
+        return self.inserted + self.updated
+
+    def __iadd__(self, other: "UpsertResult"):
+        self.inserted += other.inserted
+        self.updated += other.updated
+        self.unchanged += other.unchanged
+        return self
+
+
+def upsert_jobs(engine: Engine, rows: Iterable[dict], batch: int = 500) -> UpsertResult:
+    """Insert new jobs; update a job only when its content changed (same job_link, new hash).
+
+    Unchanged jobs just get checked_at bumped, so updated_at means "content really changed".
+    """
+    latest: dict[str, dict] = {}
+    for r in rows:
+        c = _clean_row(r)
+        if c["job_link"] and c["job_title"]:
+            latest[c["job_link"]] = c  # last duplicate in the input wins
+    result = UpsertResult()
+    if not latest:
+        return result
+    ts = now()
+    links = list(latest)
+    with engine.begin() as conn:
+        existing: dict[str, str] = {}
+        for i in range(0, len(links), batch):
+            q = select(jobs.c.job_link, jobs.c.content_hash).where(jobs.c.job_link.in_(links[i : i + batch]))
+            existing.update(dict(conn.execute(q).all()))
+        new, changed, same = [], [], []
+        for link, row in latest.items():
+            row["content_hash"] = content_hash(row)
+            if link not in existing:
+                new.append(dict(row, created_at=ts, updated_at=ts, checked_at=ts))
+            elif existing[link] != row["content_hash"]:
+                changed.append(row)
+            else:
+                same.append(link)
+        for i in range(0, len(new), batch):
+            conn.execute(jobs.insert(), new[i : i + batch])
+        for row in changed:
+            values = {k: v for k, v in row.items() if k != "job_link"}
+            conn.execute(update(jobs).where(jobs.c.job_link == row["job_link"])
+                         .values(**values, updated_at=ts, checked_at=ts))
+        for i in range(0, len(same), batch):
+            conn.execute(update(jobs).where(jobs.c.job_link.in_(same[i : i + batch])).values(checked_at=ts))
+    result.inserted, result.updated, result.unchanged = len(new), len(changed), len(same)
+    return result
+
+
+def links_checked_since(engine: Engine, since: datetime, source: str | None = None) -> set[str]:
+    """Links fetched at or after `since`; the collector skips these until they are due a refresh."""
+    q = select(jobs.c.job_link).where(jobs.c.checked_at >= since)
+    if source:
+        q = q.where(jobs.c.source == source)
+    with engine.connect() as conn:
+        return {r[0] for r in conn.execute(q)}
+
+
+def data_version(engine: Engine) -> tuple:
+    """Changes whenever jobs are added or their content changes; the API polls this to auto-reload."""
+    with engine.connect() as conn:
+        return tuple(conn.execute(select(func.count(), func.max(jobs.c.updated_at))).one())
+
+
+def load_jobs(engine: Engine) -> pd.DataFrame:
+    with engine.connect() as conn:
+        rows = conn.execute(select(*[jobs.c[c] for c in JOB_COLUMNS]).order_by(jobs.c.id)).mappings().all()
+    return pd.DataFrame([dict(r) for r in rows], columns=JOB_COLUMNS)
+
+
+def count_jobs(engine: Engine) -> int:
+    with engine.connect() as conn:
+        return conn.execute(select(func.count()).select_from(jobs)).scalar_one()
+
+
+def job_counts(engine: Engine) -> list[tuple[str, str, int]]:
+    """(source, label, count) for metrics and the CLI summary."""
+    with engine.connect() as conn:
+        q = select(jobs.c.source, jobs.c.label, func.count()).group_by(jobs.c.source, jobs.c.label)
+        return [tuple(r) for r in conn.execute(q).all()]
+
+
+def record_run(engine: Engine, site: str, query: str, status: str, jobs_found: int,
+               started_at: datetime, error: str | None = None) -> None:
+    with engine.begin() as conn:
+        conn.execute(scrape_runs.insert().values(
+            site=site, query=query[:200], status=status, jobs_found=jobs_found,
+            error=(error or None) and error[:2000], started_at=started_at, finished_at=now()))
+
+
+def last_runs(engine: Engine) -> list[dict]:
+    """Most recent run per site."""
+    with engine.connect() as conn:
+        latest = select(scrape_runs.c.site, func.max(scrape_runs.c.id).label("id")).group_by(scrape_runs.c.site).subquery()
+        q = select(scrape_runs).join(latest, scrape_runs.c.id == latest.c.id)
+        return [dict(r) for r in conn.execute(q).mappings().all()]

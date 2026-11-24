@@ -1,21 +1,5 @@
-# Backend + frontend
-fastapi>=0.115
-uvicorn[standard]>=0.30
-python-multipart>=0.0.9
-pymupdf>=1.24
-pandas>=2.2
-numpy>=1.26
-scikit-learn>=1.5
-streamlit>=1.38
-requests>=2.32
-
-# Semantic matching (optional: without these the app falls back to keyword matching).
-# For a smaller CPU-only torch: pip install torch --index-url https://download.pytorch.org/whl/cpu
-torch>=2.4
-sentence-transformers>=3.0
-transformers>=4.44
-
-# Data collection
-beautifulsoup4>=4.12
-lxml>=5.2
-selenium>=4.20
+# Everything, for running all services locally without Docker.
+# Smaller CPU-only torch first:  pip install torch --index-url https://download.pytorch.org/whl/cpu
+-r requirements/api.txt
+-r requirements/collector.txt
+-r requirements/ui.txt
