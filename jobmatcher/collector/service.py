@@ -229,9 +229,10 @@ class Collector:
         self.s = settings.validate()
         self.scraper_factory = scraper_factory
         self.stop_event = threading.Event()
-        self.backoff: dict[str, int] = {}   # site -> cycles still to skip
+        # kept in the database: a site resting after a block keeps resting after a restart
+        self.backoff = db.SiteCounter(engine, "backoff")   # site -> rounds still to skip
         self.resume = db.SearchProgress(engine)   # (site, query) -> page where a blocked search stopped
-        self.strikes: dict[str, int] = {}   # site -> consecutive blocked cycles
+        self.strikes = db.SiteCounter(engine, "strikes")   # site -> consecutive blocked rounds
 
     def _site_due(self, site: str) -> bool:
         """Whether the site runs this round (not backing off after a block, not run too recently)."""

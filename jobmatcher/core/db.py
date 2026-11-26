@@ -78,6 +78,39 @@ search_progress = Table(
 )
 
 
+site_state = Table(
+    "site_state", metadata,   # a blocked site's rest period, kept across restarts
+    Column("site", String(32), primary_key=True),
+    Column("strikes", Integer, nullable=False, default=0),   # blocked rounds in a row
+    Column("backoff", Integer, nullable=False, default=0),   # rounds still to skip
+    Column("updated_at", DateTime, nullable=False),
+    mysql_charset="utf8mb4",
+)
+
+
+class SiteCounter:
+    """Dict-like site -> int stored in one site_state column, so a restart keeps it."""
+
+    def __init__(self, engine: Engine, column: str):
+        self.engine, self.col = engine, site_state.c[column]
+
+    def get(self, site: str, default: int = 0) -> int:
+        with self.engine.connect() as conn:
+            v = conn.execute(select(self.col).where(site_state.c.site == site)).scalar()
+        return default if v is None else v
+
+    def __getitem__(self, site: str) -> int:
+        return self.get(site)
+
+    def __setitem__(self, site: str, value: int) -> None:
+        with self.engine.begin() as conn:
+            n = conn.execute(update(site_state).where(site_state.c.site == site)
+                             .values({self.col.name: value, "updated_at": now()})).rowcount
+            if not n:
+                conn.execute(site_state.insert().values(
+                    {"site": site, "strikes": 0, "backoff": 0, self.col.name: value, "updated_at": now()}))
+
+
 class SearchProgress:
     """Dict-like (site, query) -> page, kept in the database so restarts do not lose it."""
 

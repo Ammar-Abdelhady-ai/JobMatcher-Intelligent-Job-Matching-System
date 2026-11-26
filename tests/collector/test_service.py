@@ -411,3 +411,13 @@ def test_first_pass_saves_its_page_as_it_goes_and_stops_cleanly(engine):
     fetcher.calls.clear()
     run_site(engine, "linkedin", s, lambda site, headless, delay: Paged(fetcher, delay=0), resume, stop)
     assert fetcher.calls[0] == "s/5"                     # continued where it stopped
+
+
+def test_a_resting_site_keeps_resting_after_a_restart(make_collector, engine):
+    from jobmatcher.collector.service import Collector, RunResult
+    c = make_collector([Site("w")])
+    for _ in range(3):
+        c._update_backoff("w", [RunResult("w", "q", "blocked")])   # rest 4 rounds
+    restarted = Collector(engine, c.s, scraper_factory=c.scraper_factory)
+    assert restarted.backoff["w"] == 4 and restarted.strikes["w"] == 3
+    assert restarted._site_due("w") is False and restarted.backoff["w"] == 3
