@@ -25,4 +25,8 @@ SUMMARIZER_MODEL = os.environ.get("JOBMATCHER_SUMMARIZER_MODEL", "facebook/bart-
 # How often the API checks the database for jobs added/changed by the collector (0 = never).
 RELOAD_INTERVAL = float(os.environ.get("JOBMATCHER_RELOAD_INTERVAL", "60"))
 
+# Match only jobs the collector has seen on the site in the last N days; older postings are most
+# likely closed. Jobs imported from CSV files count as never seen. 0 = match every stored job.
+JOB_MAX_AGE_DAYS = float(os.environ.get("JOBMATCHER_JOB_MAX_AGE_DAYS", "14"))
+
 MAX_UPLOAD_BYTES = int(os.environ.get("JOBMATCHER_MAX_UPLOAD_MB", "10")) * 1024 * 1024

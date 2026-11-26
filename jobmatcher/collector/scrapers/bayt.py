@@ -23,7 +23,8 @@ class BaytScraper(Scraper):
 
     def search_url(self, query: str, page: int, location: str) -> str:
         # The old notebook built this per word-count and had a "hhttps" typo for 3-word queries.
-        return f"{BASE}/en/{slug(location)}/jobs/{slug(query)}-jobs/?page={page + 1}"
+        topic = f"{slug(query)}-jobs/" if query else ""  # empty query: every job in the country
+        return f"{BASE}/en/{slug(location)}/jobs/{topic}?page={page + 1}"
 
     def parse_search(self, html: str) -> list[Job]:
         if is_blocked(html):

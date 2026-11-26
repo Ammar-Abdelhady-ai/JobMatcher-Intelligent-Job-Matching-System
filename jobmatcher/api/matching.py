@@ -24,6 +24,15 @@ def job_text(df: pd.DataFrame) -> pd.Series:
     return pd.concat(parts, axis=1).agg(" ".join, axis=1).str.split().str.join(" ")
 
 
+def semantic_text(df: pd.DataFrame) -> pd.Series:
+    """"title\nrequirements description" per job, for Embedder.encode_jobs.
+
+    Requirements come first because they carry the skills; the title is repeated on every chunk.
+    """
+    col = lambda c: df[c].fillna("").astype(str).str.split().str.join(" ")
+    return col("job_title") + "\n" + (col("job_requirements") + " " + col("job_description")).str.strip()
+
+
 class JobMatcher:
     def __init__(self, jobs: pd.DataFrame, embedder=None, semantic_weight: float = 0.6,
                  cache_dir: Path | None = None):
@@ -50,7 +59,7 @@ class JobMatcher:
         if embedder is not None:
             from jobmatcher.api.embeddings import cached_job_vectors
 
-            self.job_embeddings = cached_job_vectors(embedder, texts.tolist(), cache_dir)
+            self.job_embeddings = cached_job_vectors(embedder, semantic_text(self.jobs).tolist(), cache_dir)
 
     @classmethod
     def from_csv(cls, path: str | Path, **kwargs) -> "JobMatcher":

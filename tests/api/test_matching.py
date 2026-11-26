@@ -99,6 +99,12 @@ def test_embedding_cache_is_reused(jobs_df, fake_embedder, tmp_path):
     assert calls["n"] == 2
 
 
+def test_unwritable_embedding_cache_does_not_stop_the_matcher(jobs_df, fake_embedder, tmp_path):
+    blocker = tmp_path / "not-a-folder"
+    blocker.write_text("x")  # the cache "folder" is a file, so saving the cache fails
+    m = JobMatcher(jobs_df, embedder=fake_embedder, cache_dir=blocker / "cache")
+    assert len(m) == len(jobs_df)
+
 def test_real_dataset_sanity(legacy_jobs_df):
     m = JobMatcher(legacy_jobs_df)
     assert len(m) > 1000
@@ -123,3 +129,51 @@ def test_duplicate_postings_are_collapsed(jobs_df):
 def test_jobs_without_company_are_not_merged(jobs_df):
     rows = jobs_df.assign(company_name="", job_title="Engineer")
     assert len(JobMatcher(rows).rank("engineer", 10)) == 4
+
+
+# ---------------- whole-posting job vectors ----------------
+
+import numpy as np
+
+from jobmatcher.api.embeddings import Embedder
+from jobmatcher.api.matching import semantic_text
+
+
+class RecordingModel:
+    """Stands in for SentenceTransformer: one dimension per keyword, and records the chunks."""
+    WORDS = ["laravel", "marketing", "developer"]
+
+    def __init__(self):
+        self.seen = []
+
+    def encode(self, chunks, **kw):
+        self.seen += list(chunks)
+        v = np.array([[c.lower().count(w) for w in self.WORDS] for c in chunks], dtype=np.float32) + 1e-3
+        return v / np.linalg.norm(v, axis=1, keepdims=True)
+
+
+def test_job_vector_reads_the_whole_posting_not_only_the_intro():
+    e = Embedder()
+    e._model = RecordingModel()
+    intro = " ".join(["marketing"] * 400)            # long company introduction first...
+    text = "PHP Developer\n" + intro + " laravel" * 40  # ...the skills come at the end
+    vec = e.encode_jobs([text])[0]
+    assert vec[0] > 0.1                                # the Laravel part counts (truncation gave ~0)
+    assert "laravel" in e._model.seen[-1]              # the end of the posting was read
+    assert all(c.startswith("PHP Developer. ") for c in e._model.seen)  # title on every chunk
+    assert len(e._model.seen) == 3                     # 440 words -> 3 chunks of <= 150
+    assert np.isclose(np.linalg.norm(vec), 1.0)
+
+
+def test_job_text_without_title_and_empty_text():
+    e = Embedder()
+    e._model = RecordingModel()
+    vecs = e.encode_jobs(["laravel developer", ""])
+    assert vecs.shape == (2, 3) and e._model.seen[0] == "laravel developer"
+
+
+def test_semantic_text_puts_title_then_requirements_first(jobs_df):
+    t = semantic_text(jobs_df.iloc[[0]]).iat[0]
+    title, body = t.split("\n", 1)
+    assert title == jobs_df.job_title.iat[0]
+    assert body.startswith(jobs_df.job_requirements.iat[0].split()[0])

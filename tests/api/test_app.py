@@ -155,3 +155,22 @@ def test_database_collector(engine, jobs_df):
     jobs = {tuple(s.labels.values()): s.value for s in fams["jobmatcher_db_jobs"].samples}
     assert jobs[("linkedin", "data science")] == 1
     assert fams["jobmatcher_last_scrape_jobs"].samples[0].value == 7
+
+
+def test_api_matches_only_fresh_jobs(engine, jobs_df, monkeypatch):
+    from jobmatcher.core import config, db
+    monkeypatch.setattr(config, "JOB_MAX_AGE_DAYS", 14)
+    db.upsert_jobs(engine, jobs_df.iloc[:1].to_dict(orient="records"), seen=False)  # old CSV job
+    db.upsert_jobs(engine, jobs_df.iloc[1:].to_dict(orient="records"))              # seen live
+    app = create_app(summarizer=PassthroughSummarizer(), engine=engine, register_db_metrics=False)
+    with TestClient(app) as c:
+        assert c.get("/").json()["jobs"] == 3
+
+
+def test_api_falls_back_to_all_jobs_when_none_are_fresh(engine, jobs_df, monkeypatch):
+    from jobmatcher.core import config, db
+    monkeypatch.setattr(config, "JOB_MAX_AGE_DAYS", 14)
+    db.upsert_jobs(engine, jobs_df.to_dict(orient="records"), seen=False)
+    app = create_app(summarizer=PassthroughSummarizer(), engine=engine, register_db_metrics=False)
+    with TestClient(app) as c:  # serves instead of crash-looping
+        assert c.get("/").json()["jobs"] == 4

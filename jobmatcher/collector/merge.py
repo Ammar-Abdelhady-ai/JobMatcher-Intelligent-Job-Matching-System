@@ -13,6 +13,7 @@ from pathlib import Path
 import pandas as pd
 
 from jobmatcher import JOB_COLUMNS
+from jobmatcher.core.links import canonical_link
 
 log = logging.getLogger("jobmatcher.merge")
 
@@ -58,6 +59,7 @@ def normalize(df: pd.DataFrame) -> pd.DataFrame:
     df = df[JOB_COLUMNS].copy()
     df["job_title"] = df["job_title"].map(clean_title)
     df["label"] = df["label"].fillna("").astype(str).str.strip().str.lower()
+    df["job_link"] = df["job_link"].map(lambda v: canonical_link(v) if isinstance(v, str) else v)
     missing_source = df["source"].isna() | (df["source"].astype(str).str.strip() == "")
     df.loc[missing_source, "source"] = df.loc[missing_source, "job_link"].map(source_of)
     return df

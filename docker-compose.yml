@@ -14,6 +14,12 @@ name: jobmatcher
 x-db-env: &db-env
   DATABASE_URL: mysql+pymysql://${DB_USER:-jobmatcher}:${DB_PASSWORD:-jobmatcher}@db:3306/${DB_NAME:-jobmatcher}?charset=utf8mb4
 
+# Folder mounts of always-on services use create_host_path: false. Docker restarts these services
+# by itself at boot, possibly before the disk holding this project is mounted (e.g. a partition the
+# desktop mounts at login). Without this, Docker would create empty folders in its place: MariaDB
+# would start a new, empty database, and the leftover folders would push the real disk to another
+# mount point. With it, such a service simply does not start until ./start.sh runs after login.
+
 x-otel-env: &otel-env
   OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
   OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
@@ -41,7 +47,10 @@ services:
       MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-rootpass}
     command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
     volumes:
-      - ${DATA_ROOT:-./.docker-data}/mariadb:/var/lib/mysql
+      - type: bind
+        source: ${DATA_ROOT:-./.docker-data}/mariadb
+        target: /var/lib/mysql
+        bind: { create_host_path: false }
     ports:
       - "127.0.0.1:${DB_PORT:-3307}:3306"   # for local tools / tests; localhost only
     depends_on:
@@ -82,12 +91,36 @@ services:
       <<: [*db-env, *otel-env]
       OTEL_SERVICE_NAME: jobmatcher-collector
       HOME: /tmp                   # Chromium writes config/cache under HOME; keep it on the tmpfs
-      COLLECTOR_SITES: ${COLLECTOR_SITES:-linkedin,wuzzuf,bayt,indeed}
-      COLLECTOR_QUERIES: ${COLLECTOR_QUERIES:-data science;web development;mobile app}
-      COLLECTOR_MAX_JOBS: ${COLLECTOR_MAX_JOBS:-100}
+      COLLECTOR_SITES: ${COLLECTOR_SITES:-}   # empty = linkedin,wuzzuf,bayt,indeed (+ jsearch with a key)
+      # JSearch: licensed API (Google for Jobs) for Indeed/Bayt postings; on when the key is set
+      JSEARCH_API_KEY: ${JSEARCH_API_KEY:-}
+      JSEARCH_BASE_URL: ${JSEARCH_BASE_URL:-https://jsearch.p.rapidapi.com}
+      JSEARCH_SEARCH_PATH: ${JSEARCH_SEARCH_PATH:-/search}
+      JSEARCH_AUTH: ${JSEARCH_AUTH:-rapidapi}
+      JSEARCH_COUNTRY: ${JSEARCH_COUNTRY:-eg}
+      JSEARCH_DATE_POSTED: ${JSEARCH_DATE_POSTED:-month}
+      COLLECTOR_QUERIES_JSEARCH: ${COLLECTOR_QUERIES_JSEARCH:-}   # empty = the same searches as the other sites
+      COLLECTOR_EVERY_HOURS_JSEARCH: ${COLLECTOR_EVERY_HOURS_JSEARCH:-24}   # paid: once a day, not every cycle
+      COLLECTOR_QUERIES: ${COLLECTOR_QUERIES:-data science;data analysis;web development;backend;frontend;mobile app;devops;software engineer;software testing;ui ux design;all jobs}
+      COLLECTOR_MAX_JOBS: ${COLLECTOR_MAX_JOBS:-0}   # 0 = no limit: every result page
       COLLECTOR_INTERVAL_SECONDS: ${COLLECTOR_INTERVAL_SECONDS:-1800}
       COLLECTOR_REFRESH_HOURS: ${COLLECTOR_REFRESH_HOURS:-24}
+      # Wuzzuf: its listing stops at ~98 pages (~1,500 jobs) per search although it holds ~5,000,
+      # so the full listing is read through many smaller searches; a gentle pace keeps a long run
+      # under its bot check
+      COLLECTOR_QUERIES_WUZZUF: ${COLLECTOR_QUERIES_WUZZUF:-all jobs;sales;accounting;finance;marketing;customer service;human resources;engineering;administration;logistics;medical;teaching;design;operations;project management;data science;data analysis;web development;backend;frontend;mobile app;devops;software engineer;software testing;ui ux design}
+      COLLECTOR_DELAY_WUZZUF: ${COLLECTOR_DELAY_WUZZUF:-8}
+      # Bayt and Indeed block automated browsing today; they are retried with backoff (up to every
+      # ~4 h). If they let us in, the same gentle settings keep a long run under their bot check.
+      COLLECTOR_DELAY_LINKEDIN: ${COLLECTOR_DELAY_LINKEDIN:-2}   # LinkedIn answers HTTP 429 at 1 request/second
+      COLLECTOR_EVERY_HOURS_LINKEDIN: ${COLLECTOR_EVERY_HOURS_LINKEDIN:-1}   # and when re-checked every 30 minutes
+      COLLECTOR_QUERIES_BAYT: ${COLLECTOR_QUERIES_BAYT:-all jobs}
+      COLLECTOR_DELAY_BAYT: ${COLLECTOR_DELAY_BAYT:-4}
+      COLLECTOR_QUERIES_INDEED: ${COLLECTOR_QUERIES_INDEED:-all jobs}
+      COLLECTOR_DELAY_INDEED: ${COLLECTOR_DELAY_INDEED:-4}
+      COLLECTOR_MIN_RELEVANCE: ${COLLECTOR_MIN_RELEVANCE:-0}   # 0 = never cut a search as off-topic
       COLLECTOR_HEADLESS: "true"
+    stop_grace_period: 60s   # finish the current job and save progress before stopping
     shm_size: 1gb   # Chromium
     tmpfs: ["/tmp:mode=1777"]   # browser profiles/temp files in memory, independent of host disk
     ports:
@@ -105,10 +138,14 @@ services:
       OTEL_SERVICE_NAME: jobmatcher-api
       HF_HUB_OFFLINE: "1"          # model is baked into the image
       JOBMATCHER_RELOAD_INTERVAL: ${API_RELOAD_INTERVAL:-60}
+      JOBMATCHER_JOB_MAX_AGE_DAYS: ${JOB_MAX_AGE_DAYS:-14}   # match only jobs seen live recently (0 = all)
       JOBMATCHER_SEMANTIC_WEIGHT: ${SEMANTIC_WEIGHT:-0.6}
     tmpfs: ["/tmp:mode=1777"]   # torch temp files in memory, independent of host disk
-    volumes:
-      - ${DATA_ROOT:-./.docker-data}/api-cache:/app/data/.cache   # embedding cache survives restarts
+    volumes:   # embedding cache survives restarts
+      - type: bind
+        source: ${DATA_ROOT:-./.docker-data}/api-cache
+        target: /app/data/.cache
+        bind: { create_host_path: false }
     ports:
       - "8000:8000"
     depends_on:
@@ -132,7 +169,11 @@ services:
     restart: unless-stopped
     command: ["--config=/etc/otelcol/config.yaml"]
     volumes:
-      - ./docker/otel/config.yaml:/etc/otelcol/config.yaml:ro
+      - type: bind
+        source: ./docker/otel/config.yaml
+        target: /etc/otelcol/config.yaml
+        read_only: true
+        bind: { create_host_path: false }
     depends_on:
       - jaeger
 
@@ -149,9 +190,20 @@ services:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.retention.time=15d
     volumes:
-      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./docker/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
-      - ${DATA_ROOT:-./.docker-data}/prometheus:/prometheus
+      - type: bind
+        source: ./docker/prometheus/prometheus.yml
+        target: /etc/prometheus/prometheus.yml
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./docker/prometheus/alerts.yml
+        target: /etc/prometheus/alerts.yml
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${DATA_ROOT:-./.docker-data}/prometheus
+        target: /prometheus
+        bind: { create_host_path: false }
     ports:
       - "9090:9090"
     depends_on:

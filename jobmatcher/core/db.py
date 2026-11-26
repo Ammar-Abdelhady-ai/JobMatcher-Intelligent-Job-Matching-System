@@ -8,7 +8,8 @@ Tables
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+import logging
+from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
 import pandas as pd
@@ -18,6 +19,12 @@ from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.engine import Engine
 
 from jobmatcher import JOB_COLUMNS
+from jobmatcher.core.links import canonical_link
+
+log = logging.getLogger("jobmatcher.db")
+
+# checked_at of jobs that came from CSV files, not from the collector: "never seen live"
+NEVER_SEEN = datetime(1970, 1, 1)
 
 metadata = MetaData()
 
@@ -61,6 +68,51 @@ scrape_runs = Table(
 )
 
 
+search_progress = Table(
+    "search_progress", metadata,   # where a search stopped by a bot check resumes next time
+    Column("site", String(32), primary_key=True),
+    Column("query", String(200), primary_key=True),
+    Column("page", Integer, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+    mysql_charset="utf8mb4",
+)
+
+
+class SearchProgress:
+    """Dict-like (site, query) -> page, kept in the database so restarts do not lose it."""
+
+    def __init__(self, engine: Engine):
+        self.engine = engine
+
+    def get(self, key: tuple[str, str], default: int = 0) -> int:
+        site, query = key
+        with self.engine.connect() as conn:
+            page = conn.execute(select(search_progress.c.page).where(
+                (search_progress.c.site == site) & (search_progress.c.query == query[:200]))).scalar()
+        return default if page is None else page
+
+    def __setitem__(self, key: tuple[str, str], page: int) -> None:
+        site, query = key
+        with self.engine.begin() as conn:
+            conn.execute(search_progress.delete().where(
+                (search_progress.c.site == site) & (search_progress.c.query == query[:200])))
+            conn.execute(search_progress.insert().values(site=site, query=query[:200], page=page, updated_at=now()))
+
+    def updated(self, key: tuple[str, str]) -> datetime | None:
+        """When the entry was last written (for COMPLETE: when the last full pass finished)."""
+        site, query = key
+        with self.engine.connect() as conn:
+            return conn.execute(select(search_progress.c.updated_at).where(
+                (search_progress.c.site == site) & (search_progress.c.query == query[:200]))).scalar()
+
+    def pop(self, key: tuple[str, str], default=None):
+        site, query = key
+        with self.engine.begin() as conn:
+            conn.execute(search_progress.delete().where(
+                (search_progress.c.site == site) & (search_progress.c.query == query[:200])))
+        return default
+
+
 def now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
 
@@ -74,6 +126,34 @@ def get_engine(url: str) -> Engine:
 
 def init_db(engine: Engine) -> None:
     metadata.create_all(engine)
+    canonicalize_links(engine)
+
+
+def canonicalize_links(engine: Engine) -> int:
+    """Rewrite stored links to their canonical form (see core/links.py); returns rows changed.
+
+    When the clean link is already stored (the collector found the job again), the copy with the
+    old tracking link is a duplicate and is deleted. Safe to run on every start: a no-op once clean.
+    """
+    with engine.begin() as conn:
+        rows = conn.execute(select(jobs.c.id, jobs.c.job_link, jobs.c.checked_at)).all()
+        by_link = {link: (id_, checked) for id_, link, checked in rows}
+        renames, deletes = {}, []
+        for id_, link, checked in sorted(rows, key=lambda r: r[2], reverse=True):  # most recently seen first
+            clean = canonical_link(link)[: LIMITS["job_link"]]
+            if clean == link:
+                continue
+            if clean in by_link or clean in renames.values():
+                deletes.append(id_)
+            else:
+                renames[id_] = clean
+        for i in range(0, len(deletes), 500):
+            conn.execute(jobs.delete().where(jobs.c.id.in_(deletes[i : i + 500])))
+        for id_, clean in renames.items():
+            conn.execute(update(jobs).where(jobs.c.id == id_).values(job_link=clean))
+    if renames or deletes:
+        log.info("job links cleaned: %d rewritten, %d duplicates removed", len(renames), len(deletes))
+    return len(renames) + len(deletes)
 
 
 def _clean_row(row: dict) -> dict:
@@ -81,6 +161,8 @@ def _clean_row(row: dict) -> dict:
     for col in JOB_COLUMNS:
         v = row.get(col, "")
         v = "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v).strip()
+        if col == "job_link":
+            v = canonical_link(v)
         if col in LIMITS:
             v = v[: LIMITS[col]]
         out[col] = v
@@ -92,7 +174,9 @@ def content_hash(row: dict) -> str:
 
     h = hashlib.sha256()
     for col in JOB_COLUMNS:
-        if col != "job_link":
+        # label/source say which search found the job, not what the job says: a job found by two
+        # searches must not count as "changed" every time
+        if col not in ("job_link", "label", "source"):
             h.update(row.get(col, "").encode())
             h.update(b"\0")
     return h.hexdigest()
@@ -115,10 +199,13 @@ class UpsertResult:
         return self
 
 
-def upsert_jobs(engine: Engine, rows: Iterable[dict], batch: int = 500) -> UpsertResult:
+def upsert_jobs(engine: Engine, rows: Iterable[dict], batch: int = 500, seen: bool = True) -> UpsertResult:
     """Insert new jobs; update a job only when its content changed (same job_link, new hash).
 
     Unchanged jobs just get checked_at bumped, so updated_at means "content really changed".
+    seen=False (CSV imports) stores the data without claiming the posting is still live:
+    checked_at is not moved, and new rows get NEVER_SEEN, so freshness filters leave them out
+    until the collector finds them on the site.
     """
     latest: dict[str, dict] = {}
     for r in rows:
@@ -139,7 +226,7 @@ def upsert_jobs(engine: Engine, rows: Iterable[dict], batch: int = 500) -> Upser
         for link, row in latest.items():
             row["content_hash"] = content_hash(row)
             if link not in existing:
-                new.append(dict(row, created_at=ts, updated_at=ts, checked_at=ts))
+                new.append(dict(row, created_at=ts, updated_at=ts, checked_at=ts if seen else NEVER_SEEN))
             elif existing[link] != row["content_hash"]:
                 changed.append(row)
             else:
@@ -147,10 +234,10 @@ def upsert_jobs(engine: Engine, rows: Iterable[dict], batch: int = 500) -> Upser
         for i in range(0, len(new), batch):
             conn.execute(jobs.insert(), new[i : i + batch])
         for row in changed:
-            values = {k: v for k, v in row.items() if k != "job_link"}
-            conn.execute(update(jobs).where(jobs.c.job_link == row["job_link"])
-                         .values(**values, updated_at=ts, checked_at=ts))
-        for i in range(0, len(same), batch):
+            values = {k: v for k, v in row.items() if k not in ("job_link", "label")}  # keep the first label
+            stamps = {"updated_at": ts, "checked_at": ts} if seen else {"updated_at": ts}
+            conn.execute(update(jobs).where(jobs.c.job_link == row["job_link"]).values(**values, **stamps))
+        for i in range(0, len(same) if seen else 0, batch):
             conn.execute(update(jobs).where(jobs.c.job_link.in_(same[i : i + batch])).values(checked_at=ts))
     result.inserted, result.updated, result.unchanged = len(new), len(changed), len(same)
     return result
@@ -165,15 +252,26 @@ def links_checked_since(engine: Engine, since: datetime, source: str | None = No
         return {r[0] for r in conn.execute(q)}
 
 
-def data_version(engine: Engine) -> tuple:
-    """Changes whenever jobs are added or their content changes; the API polls this to auto-reload."""
-    with engine.connect() as conn:
-        return tuple(conn.execute(select(func.count(), func.max(jobs.c.updated_at))).one())
+def _fresh(q, max_age_days: float | None):
+    """Only jobs the collector saw on the site within max_age_days (None/0 = every job)."""
+    if not max_age_days:
+        return q
+    return q.where(jobs.c.checked_at >= now() - timedelta(days=max_age_days))
 
 
-def load_jobs(engine: Engine) -> pd.DataFrame:
+def data_version(engine: Engine, max_age_days: float | None = None) -> tuple:
+    """Changes whenever jobs are added, change, or (with max_age_days) expire or come back.
+
+    The API polls this to auto-reload.
+    """
     with engine.connect() as conn:
-        rows = conn.execute(select(*[jobs.c[c] for c in JOB_COLUMNS]).order_by(jobs.c.id)).mappings().all()
+        return tuple(conn.execute(_fresh(select(func.count(), func.max(jobs.c.updated_at)), max_age_days)).one())
+
+
+def load_jobs(engine: Engine, max_age_days: float | None = None) -> pd.DataFrame:
+    with engine.connect() as conn:
+        q = _fresh(select(*[jobs.c[c] for c in JOB_COLUMNS]).order_by(jobs.c.id), max_age_days)
+        rows = conn.execute(q).mappings().all()
     return pd.DataFrame([dict(r) for r in rows], columns=JOB_COLUMNS)
 
 
@@ -195,6 +293,12 @@ def record_run(engine: Engine, site: str, query: str, status: str, jobs_found: i
         conn.execute(scrape_runs.insert().values(
             site=site, query=query[:200], status=status, jobs_found=jobs_found,
             error=(error or None) and error[:2000], started_at=started_at, finished_at=now()))
+
+
+def last_run_started(engine: Engine, site: str) -> datetime | None:
+    """When the site's most recent run started, or None if it never ran."""
+    with engine.connect() as conn:
+        return conn.execute(select(func.max(scrape_runs.c.started_at)).where(scrape_runs.c.site == site)).scalar()
 
 
 def last_runs(engine: Engine) -> list[dict]:

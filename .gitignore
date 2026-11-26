@@ -6,8 +6,8 @@ data/.cache/
 .vscode/
 .code/
 .claude/
-
 .docker-data/
 .env
 data/jobmatcher.db
 .docker-cli/
+backups/

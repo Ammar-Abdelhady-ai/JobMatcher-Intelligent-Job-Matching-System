@@ -111,7 +111,7 @@ class FakeScraper:
         self.site, self.fetched = site, fetched
         self.fetcher = type("F", (), {"close": lambda self: None})()
 
-    def scrape(self, query, location, max_jobs, skip=None):
+    def scrape(self, query, location, max_jobs, skip=None, on_batch=None):
         from jobmatcher.collector.scrapers.base import BlockedError, Job
 
         if self.site == "bayt":
@@ -124,6 +124,8 @@ class FakeScraper:
                 continue
             self.fetched.append(link)
             out.append(Job(job_link=link, job_title=f"{query} {i}", label=query, source=self.site))
+        if on_batch and out:
+            on_batch(out)
         return out
 
 
@@ -175,3 +177,83 @@ def test_mariadb_roundtrip(jobs_df):
     assert db.last_runs(engine)[0]["jobs_found"] == 5
     with engine.begin() as c:
         c.execute(text("DROP TABLE IF EXISTS jobs, scrape_runs"))
+
+
+# ---------------- direct links and freshness ----------------
+
+from datetime import timedelta
+
+from sqlalchemy import update as sa_update
+
+TRACKED = "https://eg.linkedin.com/jobs/view/ml-engineer-at-acme-3700000001?refId=a&trackingId=b&position=1"
+CLEAN = "https://eg.linkedin.com/jobs/view/ml-engineer-at-acme-3700000001"
+INDEED_CMP = "https://eg.indeed.com/cmp/Acme?campaignid=x&fromjk=0123456789abcdef"
+
+
+def test_links_are_stored_direct_and_clean(engine):
+    db.upsert_jobs(engine, [{"job_link": TRACKED, "job_title": "ML Engineer"},
+                            {"job_link": INDEED_CMP, "job_title": "Data Analyst"}])
+    assert sorted(db.load_jobs(engine).job_link) == [
+        "https://eg.indeed.com/viewjob?jk=0123456789abcdef", CLEAN]
+    # the collector later finds the same job under its clean link: updated, not duplicated
+    r = db.upsert_jobs(engine, [{"job_link": CLEAN, "job_title": "ML Engineer II"}])
+    assert (r.inserted, r.updated) == (0, 1)
+
+
+def test_existing_tracking_links_are_cleaned_and_duplicates_merged(engine):
+    ts = db.now()
+    with engine.begin() as conn:  # rows written before links were cleaned
+        conn.execute(db.jobs.insert(), [
+            dict(job_link=TRACKED, job_title="old copy", created_at=ts, updated_at=ts, checked_at=db.NEVER_SEEN),
+            dict(job_link=CLEAN, job_title="live copy", created_at=ts, updated_at=ts, checked_at=ts),
+            dict(job_link=INDEED_CMP, job_title="indeed", created_at=ts, updated_at=ts, checked_at=ts),
+        ])
+    db.init_db(engine)
+    df = db.load_jobs(engine)
+    assert sorted(df.job_link) == ["https://eg.indeed.com/viewjob?jk=0123456789abcdef", CLEAN]
+    assert df.loc[df.job_link == CLEAN, "job_title"].item() == "live copy"  # duplicate dropped, live row kept
+    assert db.canonicalize_links(engine) == 0  # second run: nothing to do
+
+
+def test_csv_import_is_not_counted_as_seen_live(engine):
+    db.upsert_jobs(engine, [{"job_link": "https://x/old", "job_title": "Old"}], seen=False)
+    assert db.load_jobs(engine).job_link.tolist() == ["https://x/old"]
+    assert db.load_jobs(engine, max_age_days=14).empty
+    # the collector finds it on the site: now it is fresh
+    db.upsert_jobs(engine, [{"job_link": "https://x/old", "job_title": "Old"}])
+    assert db.load_jobs(engine, max_age_days=14).job_link.tolist() == ["https://x/old"]
+    # re-importing the CSV does not make a live job stale again
+    db.upsert_jobs(engine, [{"job_link": "https://x/old", "job_title": "Old"}], seen=False)
+    assert len(db.load_jobs(engine, max_age_days=14)) == 1
+
+
+def test_jobs_not_seen_for_max_age_expire_and_change_the_version(engine, jobs_df):
+    db.upsert_jobs(engine, jobs_df.to_dict(orient="records"))
+    v1 = db.data_version(engine, 14)
+    with engine.begin() as conn:
+        conn.execute(sa_update(db.jobs).where(db.jobs.c.job_link == "https://x/1")
+                     .values(checked_at=db.now() - timedelta(days=15)))
+    fresh = db.load_jobs(engine, max_age_days=14)
+    assert len(fresh) == 3 and "https://x/1" not in set(fresh.job_link)
+    assert len(db.load_jobs(engine)) == 4  # still stored
+    assert db.data_version(engine, 14) != v1  # the API reloads and drops the expired job
+
+
+def test_same_job_found_by_two_searches_is_not_a_change_and_keeps_its_first_label(engine):
+    row = {"job_link": "https://x/9", "job_title": "Backend Developer", "job_description": "APIs"}
+    db.upsert_jobs(engine, [dict(row, label="backend")])
+    r = db.upsert_jobs(engine, [dict(row, label="web development")])
+    assert (r.updated, r.unchanged) == (0, 1)
+    r = db.upsert_jobs(engine, [dict(row, label="all jobs", job_description="APIs and queues")])
+    assert r.updated == 1
+    assert db.load_jobs(engine).label.tolist() == ["backend"]
+
+
+def test_search_progress_survives_a_new_collector(engine):
+    p = db.SearchProgress(engine)
+    assert p.get(("wuzzuf", "all jobs")) == 0
+    p[("wuzzuf", "all jobs")] = 50
+    p[("wuzzuf", "all jobs")] = 51
+    assert db.SearchProgress(engine).get(("wuzzuf", "all jobs")) == 51  # e.g. after a restart
+    p.pop(("wuzzuf", "all jobs"), None)
+    assert p.get(("wuzzuf", "all jobs")) == 0

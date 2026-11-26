@@ -20,7 +20,7 @@ from pathlib import Path
 
 from jobmatcher.core import config, db, telemetry
 from jobmatcher.collector.merge import find_csvs, merge
-from jobmatcher.collector.scrapers import SCRAPERS, make_scraper
+from jobmatcher.collector.scrapers import SCRAPERS, default_sites, make_scraper
 
 log = logging.getLogger("jobmatcher.cli")
 
@@ -50,7 +50,7 @@ def cmd_import(args) -> int:
         return 1
     with telemetry.tracer.start_as_current_span("import", attributes={"files": len(files)}):
         df = merge(files)
-        res = db.upsert_jobs(engine, df.to_dict(orient="records"))
+        res = db.upsert_jobs(engine, df.to_dict(orient="records"), seen=False)  # CSVs: not proof the job is live
     print(f"imported from {len(files)} files: {res.inserted} new, {res.updated} updated, "
           f"{res.unchanged} unchanged; database now has {db.count_jobs(engine)} jobs")
     return 0
@@ -60,7 +60,7 @@ def settings_from(args) -> "Settings":
     from jobmatcher.collector.service import Settings
 
     return Settings(
-        sites=list(SCRAPERS) if "all" in args.site else args.site,
+        sites=default_sites() if "all" in args.site else args.site,
         queries=args.query, location=args.location, max_jobs=args.max_jobs,
         interval=getattr(args, "interval", 0), refresh_hours=args.refresh_hours,
         delay=args.delay, headless=args.headless,
@@ -131,7 +131,10 @@ def main(argv=None) -> int:
         sp.add_argument("--refresh-hours", type=float, default=d.refresh_hours if d else 24,
                         help="re-fetch known jobs older than this (0 = always re-fetch)")
         sp.add_argument("--delay", type=float, default=d.delay if d else 1.0, help="seconds between requests")
-        sp.add_argument("--headless", action="store_true", default=d.headless if d else False)
+        sp.add_argument("--show-browser", dest="headless", action="store_false",
+                        help="open a visible browser window (default: runs in the background)")
+        sp.add_argument("--headless", dest="headless", action="store_true", help=argparse.SUPPRESS)  # old flag; now the default
+        sp.set_defaults(headless=d.headless if d else True)
         return d
 
     s = sub.add_parser("scrape", help="one collection cycle into the database")

@@ -9,6 +9,7 @@ from .base import Job, Scraper, clean, soup_of, text_of
 
 SEARCH = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?keywords={q}&location={loc}&start={start}"
 POSTING = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{id}"
+MIN_PROSE_CHARS = 200  # below this, the "prose" is only section headings
 
 
 def _strip_query(url: str) -> str:
@@ -19,9 +20,15 @@ def _strip_query(url: str) -> str:
 class LinkedInScraper(Scraper):
     source = "linkedin"
     page_size = 10
+    max_results = 1000  # the guest search answers HTTP 400 from start=1000 on
+    # results come in relevance order (sortBy is ignored), so new postings can sit on any page;
+    # the posted-in-the-last-24-hours filter is how a routine re-check finds every new job
+    supports_recent = True
+    recent_only = False
 
     def search_url(self, query: str, page: int, location: str) -> str:
-        return SEARCH.format(q=quote(query), loc=quote(location), start=page * self.page_size)
+        url = SEARCH.format(q=quote(query), loc=quote(location), start=page * self.page_size)
+        return url + "&f_TPR=r86400" if self.recent_only else url
 
     def parse_search(self, html: str) -> list[Job]:
         jobs = []
@@ -56,10 +63,14 @@ class LinkedInScraper(Scraper):
         if body is None:
             raise ValueError("no description block")
         # Bullet lists are usually responsibilities/requirements; keep prose as description.
+        full_text = text_of(body)
         bullets = [text_of(li) for li in body.find_all("li")]
         for ul in body.find_all(["ul", "ol"]):
             ul.decompose()
-        job.job_description = text_of(body)
+        prose = text_of(body)
+        # Postings written only as bullet lists leave just the headings as prose
+        # ("Key Duties & Responsibilities Requirements"): then the full text is the description.
+        job.job_description = prose if len(prose) >= MIN_PROSE_CHARS else full_text
         job.job_requirements = clean(" ; ".join(b for b in bullets if b))
 
         for item in s.select(".description__job-criteria-item"):

@@ -93,7 +93,7 @@ def create_app(matcher: JobMatcher | None = None, summarizer: Summarizer | None 
     def reload_if_changed(force: bool = False) -> bool:
         """Rebuild the index when the collector has added or changed jobs."""
         with reload_lock:
-            version = db.data_version(state["engine"])
+            version = db.data_version(state["engine"], config.JOB_MAX_AGE_DAYS)
             if not force and version == state["version"]:
                 return False
             state["matcher"] = build_matcher()  # swap atomically; requests keep using the old one meanwhile
@@ -111,9 +111,15 @@ def create_app(matcher: JobMatcher | None = None, summarizer: Summarizer | None 
 
     def build_matcher() -> JobMatcher:
         with stage("matcher.build"):
-            df = db.load_jobs(state["engine"])
-            if df.empty:
+            df = db.load_jobs(state["engine"], config.JOB_MAX_AGE_DAYS)
+            if df.empty and db.count_jobs(state["engine"]) == 0:
                 raise RuntimeError("The jobs table is empty. Import data first: python -m jobmatcher import")
+            if df.empty:
+                # better old jobs than no service; the next reload switches to fresh jobs as they arrive
+                log.warning("No job was seen live in the last %g days (JOBMATCHER_JOB_MAX_AGE_DAYS); "
+                            "matching every stored job until the collector finds fresh ones",
+                            config.JOB_MAX_AGE_DAYS)
+                df = db.load_jobs(state["engine"])
             m = JobMatcher(df, embedder=state["embedder"], semantic_weight=config.SEMANTIC_WEIGHT,
                            cache_dir=config.CACHE_DIR)
         JOBS_LOADED.set(len(m))

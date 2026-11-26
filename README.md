@@ -73,16 +73,32 @@ Back it up or delete it like any folder. The containers keep their temporary fil
 | `semantic: false` in `GET /` | The model couldn't load. The API log line `Semantic model unavailable (...)` gives the reason. Matching still works on keywords. |
 | Jaeger UI is empty | Send a request first. Pick service `jobmatcher-api` or `jobmatcher-collector`. Jaeger v2's HTTP API is `/api/v3/...`. |
 
+## Stopping, rebooting and starting again
+
+```bash
+./start.sh        # start, or start again after a shutdown or reboot
+./stop.sh         # optional clean stop
+```
+
+Nothing starts from scratch. Collected jobs, the page each search reached, which searches are complete, and the per-site schedules are all stored in the database (in `DATA_ROOT`). Long searches save their page as they go, and jobs are saved every 25, so even a power cut costs at most a few jobs. `start.sh` also checks whether containers can reach the internet and, if not, runs the collector on the host network.
+
+If the project sits on a disk that is mounted only after login (for example `/run/media/...`), Docker may try to restart the services at boot before that disk is there. Their folder mounts use `create_host_path: false`, so they then simply do not start, instead of creating an empty database in the wrong place. Run `./start.sh` after logging in.
+
 ## How data collection works
 
 The `collector` service loops forever:
 
 1. **All sites at the same time.** There is one thread and one browser or HTTP session per site. The queries for one site run one after another, so no single site gets hammered.
 2. **Only new data.** Links already in the database are skipped. Their detail pages are not downloaded again until they're older than `COLLECTOR_REFRESH_HOURS` (default 24h).
-3. **Updates.** When a known job is re-checked, its content hash is compared. The row is updated only if something changed. `updated_at` records real changes; `checked_at` records the last visit.
-4. Each site and query run is written to `scrape_runs`: ok, empty, blocked or error.
-5. The collector sleeps `COLLECTOR_INTERVAL_SECONDS` (default 30 min), then starts again.
-6. **Blocked sites.** A site that blocks the collector is skipped for 1, 2, 4, then up to 8 cycles. The other sites keep running.
+3. **Every job, no limits.** Each site runs 10 topic searches plus `all jobs`, an empty search that pages through every job the site lists (Wuzzuf: about 5,000 in Egypt). `COLLECTOR_MAX_JOBS=0` reads every result page. Jobs are saved every 25, so a long search keeps its progress if it stops midway. LinkedIn's public search shows at most about 1,000 jobs per search, so LinkedIn coverage comes from the topic searches.
+   Wuzzuf shows at most ~98 result pages (~1,500 jobs) per search although it lists ~5,000, so it runs `all jobs` plus 24 topic and job-area searches that together cover the listing (jobs already stored are skipped) at a slower pace (`COLLECTOR_DELAY_WUZZUF=8` seconds between requests; a search its bot check stops resumes at the same page on the next run): at full speed a long run trips its Cloudflare bot check. Bayt and Indeed get the same gentle settings, ready for when a retry gets through. Any site can be tuned the same way with `COLLECTOR_QUERIES_<SITE>` and `COLLECTOR_DELAY_<SITE>`.
+   Optional: `COLLECTOR_MIN_RELEVANCE=0.3` stops a topic search at the first page (after page 1) where fewer than 30% of titles match the topic, to collect only on-topic jobs (e.g. "mobile app" also matches Android, iOS and Flutter). The default `0` keeps everything.
+4. **Direct links.** Every link is stored in one clean form that opens the posting itself: LinkedIn tracking parameters are removed and Indeed company-page links become `viewjob?jk=…` links. Older rows are cleaned on start and duplicates merged.
+5. **Only live jobs are matched.** The api matches jobs the collector has seen on a site in the last `JOB_MAX_AGE_DAYS` days (default 14; `0` = every stored job). A closed posting drops out of search results, stops being re-checked, and leaves matching after that window. Jobs imported from CSV files count as never seen until the collector finds them live.
+6. **Updates.** When a known job is re-checked, its content hash is compared. The row is updated only if something changed. `updated_at` records real changes; `checked_at` records the last visit.
+7. Each site and query run is written to `scrape_runs`: ok, empty, blocked or error.
+8. The collector sleeps `COLLECTOR_INTERVAL_SECONDS` (default 30 min), then starts again.
+9. **Blocked sites.** A site that blocks the collector is skipped for 1, 2, 4, then up to 8 cycles. The other sites keep running.
 
 The api checks the database every `API_RELOAD_INTERVAL` seconds. When jobs were added or changed, it rebuilds its index, and only new or changed jobs get re-encoded by the model.
 
@@ -93,9 +109,12 @@ The api checks the database every `API_RELOAD_INTERVAL` seconds. When jobs were 
 | LinkedIn | Public guest pages, plain HTTP | ✅ works |
 | Wuzzuf | Browser (Chromium), reads the page's schema.org `JobPosting` data | ✅ works |
 | Bayt | Browser, `JobPosting` data | ⛔ Cloudflare blocks automated browsers. Reported as `blocked`, retried with backoff |
-| Indeed | Browser, `JobPosting` data | ⛔ "Blocked - Indeed.com" for automated browsers. Reported as `blocked` |
+| Indeed | Browser, `JobPosting` data | ⛔ "Blocked - Indeed.com" for automated browsers. Reported as `blocked`, retried with backoff (up to every ~4 h) |
+| **JSearch** (Indeed, Bayt and more) | Licensed API over Google for Jobs, plain HTTPS + JSON | ✅ with an API key (`JSEARCH_API_KEY`); off without one |
 
-The scrapers do not try to hide automation or get around bot protection. If you run the CLI locally with a visible browser (no `--headless`), you can complete a check by hand when a site shows one.
+**Getting Indeed and Bayt jobs.** Their sites block automated browsing, and this project does not get around that. The legitimate route is JSearch, a paid API that already aggregates Google for Jobs, which lists many Indeed and Bayt postings. Get a key (RapidAPI "JSearch", or OpenWeb Ninja directly), put it in `.env` as `JSEARCH_API_KEY`, and restart the collector. Each job is stored under the site that published it (`indeed`, `bayt`, `linkedin`, ...) with a direct link, and merges with jobs the scrapers already found. JSearch is paid per request (one request = 10 jobs), so it runs once a day (`COLLECTOR_EVERY_HOURS_JSEARCH=24`) with only recent postings (`JSEARCH_DATE_POSTED=month`); see `.env.example` for the address and login settings of your provider.
+
+The scrapers do not try to hide automation or get around bot protection. The browser always runs in the background (headless). To watch it, or to complete a check by hand when a site shows one, run the CLI with `--show-browser`.
 
 ## How matching works
 
@@ -137,7 +156,7 @@ To use the Docker MariaDB from your machine, set `DATABASE_URL=mysql+pymysql://j
 ## Tests
 
 ```bash
-pytest                    # 108 offline tests: parsers on saved real pages, DB, collector, API, metrics, tracing
+pytest                    # 140 offline tests: parsers on saved real pages, DB, collector, API, metrics, tracing
 pytest -m model           # real MiniLM model on the real dataset, API end-to-end
 pytest -m live            # real scraping (LinkedIn and Wuzzuf must pass; blocked sites are xfail)
 # whole suite on real MariaDB (use a throwaway database: tables are dropped per test)
