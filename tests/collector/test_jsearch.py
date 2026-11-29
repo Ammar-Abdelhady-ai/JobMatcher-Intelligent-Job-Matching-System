@@ -113,5 +113,5 @@ def test_paid_site_runs_at_most_every_n_hours(engine, monkeypatch):
     monkeypatch.setenv("COLLECTOR_EVERY_HOURS_JSEARCH", "24")
     c = Collector(engine, Settings(sites=["linkedin", "jsearch"], queries=["x"]))
     assert c._sites_this_cycle() == ["linkedin", "jsearch"]  # never ran
-    db.record_run(engine, "jsearch", "x", "ok", 5, db.now())
-    assert c._sites_this_cycle() == ["linkedin"]  # ran just now: wait a day
+    db.record_round_finished(engine, "jsearch")
+    assert c._sites_this_cycle() == ["linkedin"]  # finished a round just now: wait a day

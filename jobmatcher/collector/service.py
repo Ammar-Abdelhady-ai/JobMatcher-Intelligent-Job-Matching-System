@@ -237,13 +237,13 @@ class Collector:
     def _site_due(self, site: str) -> bool:
         """Whether the site runs this round (not backing off after a block, not run too recently)."""
         every = self.s.every_hours_for(site)
-        last = db.last_run_started(self.engine, site) if every > 0 else None
+        last = db.last_round_finished(self.engine, site) if every > 0 else None
         due = False
         if self.backoff.get(site, 0) > 0:
             self.backoff[site] -= 1
             log.info("[%s] blocked recently; skipping this round (%d more)", site, self.backoff[site])
         elif last is not None and db.now() - last < timedelta(hours=every):
-            log.info("[%s] ran at %s; runs every %gh, skipping this round", site, last, every)
+            log.info("[%s] last round finished at %s; runs every %gh, skipping this round", site, last, every)
         else:
             due = True
         BACKOFF.labels(site).set(self.backoff.get(site, 0))
@@ -251,6 +251,12 @@ class Collector:
 
     def _sites_this_cycle(self) -> list[str]:
         return [site for site in self.s.sites if self._site_due(site)]
+
+    def _round_finished(self, site: str, results: list[RunResult]) -> None:
+        """Remember the round for the site's schedule, unless a shutdown cut it off."""
+        if self.stop_event.is_set() or any(r.status == "stopped" for r in results):
+            return
+        db.record_round_finished(self.engine, site)
 
     def _record(self, site: str, results: list[RunResult]) -> None:
         self._update_backoff(site, results)
@@ -288,6 +294,7 @@ class Collector:
                     for site, fut in futures.items():
                         site_results = fut.result()
                         self._record(site, site_results)
+                        self._round_finished(site, site_results)
                         results += site_results
         DB_JOBS.set(db.count_jobs(self.engine))
         CYCLES.inc()
@@ -335,6 +342,7 @@ class Collector:
                         results = run_site(self.engine, site, self.s, self.scraper_factory, self.resume,
                                            self.stop_event)
                     self._record(site, results)
+                    self._round_finished(site, results)
                     total = {k: sum(getattr(r, k) for r in results) for k in ("inserted", "updated", "unchanged", "skipped")}
                     DB_JOBS.set(db.count_jobs(self.engine))
                     CYCLES.inc()

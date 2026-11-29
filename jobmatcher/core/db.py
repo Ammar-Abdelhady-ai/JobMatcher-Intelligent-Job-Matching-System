@@ -88,6 +88,28 @@ site_state = Table(
 )
 
 
+site_rounds = Table(
+    "site_rounds", metadata,   # when each site last finished a whole round (for per-site schedules)
+    Column("site", String(32), primary_key=True),
+    Column("finished_at", DateTime, nullable=False),
+    mysql_charset="utf8mb4",
+)
+
+
+def last_round_finished(engine: Engine, site: str) -> datetime | None:
+    """When the site last finished a round. A round cut off by a shutdown is not counted, so a
+    restart carries on with it instead of waiting for the site's next scheduled slot."""
+    with engine.connect() as conn:
+        return conn.execute(select(site_rounds.c.finished_at).where(site_rounds.c.site == site)).scalar()
+
+
+def record_round_finished(engine: Engine, site: str) -> None:
+    with engine.begin() as conn:
+        n = conn.execute(update(site_rounds).where(site_rounds.c.site == site).values(finished_at=now())).rowcount
+        if not n:
+            conn.execute(site_rounds.insert().values(site=site, finished_at=now()))
+
+
 class SiteCounter:
     """Dict-like site -> int stored in one site_state column, so a restart keeps it."""
 

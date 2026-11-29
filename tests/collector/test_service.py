@@ -421,3 +421,16 @@ def test_a_resting_site_keeps_resting_after_a_restart(make_collector, engine):
     restarted = Collector(engine, c.s, scraper_factory=c.scraper_factory)
     assert restarted.backoff["w"] == 4 and restarted.strikes["w"] == 3
     assert restarted._site_due("w") is False and restarted.backoff["w"] == 3
+
+
+def test_a_round_cut_off_by_shutdown_does_not_count_for_the_schedule(make_collector, engine, monkeypatch):
+    """LinkedIn runs at most hourly. If a reboot cuts its round short, the next start must carry
+    on at once rather than wait for the next hourly slot."""
+    from jobmatcher.collector.service import RunResult
+    from jobmatcher.core import db
+    monkeypatch.setenv("COLLECTOR_EVERY_HOURS_W", "1")
+    c = make_collector([Site("w")])
+    c._round_finished("w", [RunResult("w", "q1", "ok"), RunResult("w", "q2", "stopped")])
+    assert db.last_round_finished(engine, "w") is None and c._site_due("w")
+    c._round_finished("w", [RunResult("w", "q1", "ok")])
+    assert db.last_round_finished(engine, "w") is not None and not c._site_due("w")
