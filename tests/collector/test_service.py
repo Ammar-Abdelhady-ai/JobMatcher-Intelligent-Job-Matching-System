@@ -434,3 +434,60 @@ def test_a_round_cut_off_by_shutdown_does_not_count_for_the_schedule(make_collec
     assert db.last_round_finished(engine, "w") is None and c._site_due("w")
     c._round_finished("w", [RunResult("w", "q1", "ok")])
     assert db.last_round_finished(engine, "w") is not None and not c._site_due("w")
+
+
+def test_jobs_in_search_results_stay_live_without_downloading_them_again(engine):
+    """Re-downloading every known job each day got LinkedIn to rate-limit us. A job seen in the
+    search results is live: it is marked so, and its full posting is downloaded again only when the
+    last download is older than COLLECTOR_DETAIL_REFRESH_DAYS."""
+    from datetime import timedelta
+    from sqlalchemy import select, update as sa_update
+    from jobmatcher.collector.scrapers.base import Job, Scraper
+    from jobmatcher.collector.service import Settings, run_site
+    from jobmatcher.core import db
+
+    fetched = []
+
+    class S(Scraper):
+        source = "p"
+
+        def search_url(self, q, page, loc):
+            return f"s/{page}"
+
+        def parse_search(self, html):
+            return [Job(job_link=l, job_title=l) for l in html.split(",") if l]
+
+        def parse_job(self, html, job):
+            fetched.append(job.job_link)
+            return job
+
+    class F:
+        def get(self, url):
+            return {"s/0": "https://x/recent,https://x/old", "s/1": ""}.get(url, url)
+
+        def close(self):
+            pass
+
+    db.upsert_jobs(engine, [{"job_link": l, "job_title": "t", "source": "linkedin"} for l in ("https://x/recent", "https://x/old")])
+    two_days, ten_days = db.now() - timedelta(days=2), db.now() - timedelta(days=10)
+    with engine.begin() as conn:  # both last seen 2 days ago; "old" was last downloaded 10 days ago
+        conn.execute(sa_update(db.jobs).values(checked_at=two_days, fetched_at=two_days))
+        conn.execute(sa_update(db.jobs).where(db.jobs.c.job_link == "https://x/old").values(fetched_at=ten_days))
+    s = Settings(sites=["linkedin"], queries=["all jobs"], refresh_hours=24, delay=0)
+    run_site(engine, "linkedin", s, lambda site, headless, delay: S(F(), delay=0))
+    assert fetched == ["https://x/old"]                       # only the stale one downloaded
+    with engine.connect() as conn:
+        checked = dict(conn.execute(select(db.jobs.c.job_link, db.jobs.c.checked_at)).all())
+    assert all(t > two_days for t in checked.values())       # both marked live now
+
+
+def test_database_upgrade_adds_fetched_at(engine):
+    from sqlalchemy import inspect, text
+    from jobmatcher.core import db
+    db.upsert_jobs(engine, [{"job_link": "https://x/1", "job_title": "t"}])
+    with engine.begin() as conn:  # a database from before the column existed
+        conn.execute(text("ALTER TABLE jobs DROP COLUMN fetched_at"))
+    db.init_db(engine)
+    assert "fetched_at" in {c["name"] for c in inspect(engine).get_columns("jobs")}
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT fetched_at IS NOT NULL FROM jobs")).scalar() == 1

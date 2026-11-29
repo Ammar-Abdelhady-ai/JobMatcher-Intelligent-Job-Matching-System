@@ -105,6 +105,7 @@ services:
       COLLECTOR_MAX_JOBS: ${COLLECTOR_MAX_JOBS:-0}   # 0 = no limit: every result page
       COLLECTOR_INTERVAL_SECONDS: ${COLLECTOR_INTERVAL_SECONDS:-1800}
       COLLECTOR_REFRESH_HOURS: ${COLLECTOR_REFRESH_HOURS:-24}
+      COLLECTOR_DETAIL_REFRESH_DAYS: ${COLLECTOR_DETAIL_REFRESH_DAYS:-7}   # re-download a known posting at most this often
       # Wuzzuf: its listing stops at ~98 pages (~1,500 jobs) per search although it holds ~5,000,
       # so the full listing is read through many smaller searches; a gentle pace keeps a long run
       # under its bot check

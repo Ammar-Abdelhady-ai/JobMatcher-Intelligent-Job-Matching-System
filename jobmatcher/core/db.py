@@ -49,7 +49,8 @@ jobs = Table(
     Column("content_hash", String(64), nullable=False, default=""),
     Column("created_at", DateTime, nullable=False),   # first seen
     Column("updated_at", DateTime, nullable=False, index=True),   # content last changed
-    Column("checked_at", DateTime, nullable=False),   # last time the posting was fetched
+    Column("checked_at", DateTime, nullable=False),   # last time the posting was seen live on its site
+    Column("fetched_at", DateTime, nullable=True),    # last time its full posting was downloaded
     mysql_charset="utf8mb4",
     mysql_collate="utf8mb4_unicode_ci",
 )
@@ -181,7 +182,39 @@ def get_engine(url: str) -> Engine:
 
 def init_db(engine: Engine) -> None:
     metadata.create_all(engine)
+    _add_missing_columns(engine)
     canonicalize_links(engine)
+
+
+def _add_missing_columns(engine: Engine) -> None:
+    """create_all() makes new tables but never changes existing ones: add columns added later."""
+    from sqlalchemy import inspect, text
+
+    have = {c["name"] for c in inspect(engine).get_columns("jobs")}
+    if "fetched_at" not in have:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE jobs ADD COLUMN fetched_at DATETIME NULL"))
+            conn.execute(text("UPDATE jobs SET fetched_at = checked_at WHERE checked_at > :never"),
+                         {"never": NEVER_SEEN})
+        log.info("database upgraded: jobs.fetched_at added")
+
+
+def links_fetched_since(engine: Engine, since: datetime, source: str | None = None) -> set[str]:
+    """Links whose full posting was downloaded at or after `since`."""
+    q = select(jobs.c.job_link).where(jobs.c.fetched_at >= since)
+    if source:
+        q = q.where(jobs.c.source == source)
+    with engine.connect() as conn:
+        return {r[0] for r in conn.execute(q)}
+
+
+def touch_links(engine: Engine, links: Iterable[str], batch: int = 500) -> int:
+    """Mark jobs as seen live now (they are in the site's search results) without re-downloading."""
+    links, ts = list(dict.fromkeys(links)), now()
+    with engine.begin() as conn:
+        for i in range(0, len(links), batch):
+            conn.execute(update(jobs).where(jobs.c.job_link.in_(links[i : i + batch])).values(checked_at=ts))
+    return len(links)
 
 
 def canonicalize_links(engine: Engine) -> int:
@@ -281,7 +314,8 @@ def upsert_jobs(engine: Engine, rows: Iterable[dict], batch: int = 500, seen: bo
         for link, row in latest.items():
             row["content_hash"] = content_hash(row)
             if link not in existing:
-                new.append(dict(row, created_at=ts, updated_at=ts, checked_at=ts if seen else NEVER_SEEN))
+                new.append(dict(row, created_at=ts, updated_at=ts, checked_at=ts if seen else NEVER_SEEN,
+                                fetched_at=ts if seen else None))
             elif existing[link] != row["content_hash"]:
                 changed.append(row)
             else:
@@ -290,10 +324,11 @@ def upsert_jobs(engine: Engine, rows: Iterable[dict], batch: int = 500, seen: bo
             conn.execute(jobs.insert(), new[i : i + batch])
         for row in changed:
             values = {k: v for k, v in row.items() if k not in ("job_link", "label")}  # keep the first label
-            stamps = {"updated_at": ts, "checked_at": ts} if seen else {"updated_at": ts}
+            stamps = {"updated_at": ts, "checked_at": ts, "fetched_at": ts} if seen else {"updated_at": ts}
             conn.execute(update(jobs).where(jobs.c.job_link == row["job_link"]).values(**values, **stamps))
         for i in range(0, len(same) if seen else 0, batch):
-            conn.execute(update(jobs).where(jobs.c.job_link.in_(same[i : i + batch])).values(checked_at=ts))
+            conn.execute(update(jobs).where(jobs.c.job_link.in_(same[i : i + batch]))
+                         .values(checked_at=ts, fetched_at=ts))
     result.inserted, result.updated, result.unchanged = len(new), len(changed), len(same)
     return result
 

@@ -58,6 +58,9 @@ class Settings:
     max_jobs: int = field(default_factory=lambda: int(os.environ.get("COLLECTOR_MAX_JOBS", "0")))
     interval: float = field(default_factory=lambda: float(os.environ.get("COLLECTOR_INTERVAL_SECONDS", "1800")))
     refresh_hours: float = field(default_factory=lambda: float(os.environ.get("COLLECTOR_REFRESH_HOURS", "24")))
+    # a job seen in search results counts as live without downloading it again; its full posting is
+    # re-downloaded (to catch edits) only when the last download is older than this
+    detail_refresh_days: float = field(default_factory=lambda: float(os.environ.get("COLLECTOR_DETAIL_REFRESH_DAYS", "7")))
     delay: float = field(default_factory=lambda: float(os.environ.get("COLLECTOR_DELAY", "1.0")))
     # stop a topic search at the first page with fewer matching titles than this share (0 = never)
     min_relevance: float = field(default_factory=lambda: float(os.environ.get("COLLECTOR_MIN_RELEVANCE", "0")))
@@ -156,11 +159,27 @@ def run_site(engine, site: str, s: Settings, scraper_factory=make_scraper,
                 started = db.now()
                 fresh = (db.links_checked_since(engine, started - timedelta(hours=s.refresh_hours), source=site)
                          if s.refresh_hours > 0 else set())
+                # seen recently enough in full: no download, only "still live" (cuts requests ~7x)
+                recent = (db.links_fetched_since(engine, started - timedelta(days=s.detail_refresh_days), source=site)
+                          - fresh if s.detail_refresh_days > 0 and s.refresh_hours > 0 else set())
+                seen_live: set[str] = set()
+
+                def skip(link, fresh=fresh, recent=recent, seen_live=seen_live):
+                    if link in fresh:
+                        return True
+                    if link in recent:
+                        seen_live.add(link)
+                        return True
+                    return False
+
                 r = RunResult(site, query, "ok")
                 res = db.UpsertResult()
 
-                def save(batch, res=res):  # called every few jobs, so long searches save as they go
+                def save(batch, res=res, seen_live=seen_live):  # called every few jobs, so long searches save as they go
                     res += db.upsert_jobs(engine, [j.to_row() for j in batch])
+                    if seen_live:
+                        db.touch_links(engine, seen_live)
+                        seen_live.clear()
 
                 progress = resume.get((site, query), 0)
                 start_page = max(progress, 0)
@@ -183,8 +202,11 @@ def run_site(engine, site: str, s: Settings, scraper_factory=make_scraper,
                     try:
                         kwargs = {"start_page": start_page} if start_page else {}
                         jobs = scraper.scrape(query, location=s.location, max_jobs=s.max_jobs,
-                                              skip=fresh.__contains__, on_batch=save, **kwargs)
+                                              skip=skip, on_batch=save, **kwargs)
                     finally:
+                        if seen_live:
+                            db.touch_links(engine, seen_live)
+                            seen_live.clear()
                         r.inserted, r.updated, r.unchanged = res.inserted, res.updated, res.unchanged
                         r.skipped = getattr(scraper, "skipped", 0)
                     if mode != "recent":  # a full pass read to the end (a recent-only pass is not one)
